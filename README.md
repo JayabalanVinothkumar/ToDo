@@ -5,7 +5,8 @@ A to-do app that drops your tasks into the gaps in your day. Plain HTML, CSS and
 - **+** adds a task: type a name and minutes, such as `Gym 45`.
 - **Fit my day**: pull it down and the tasks fall into the free gaps between today's events.
 - Drag the handle on a block when it runs over; tasks that no longer fit move to a later slot.
-- Tap a gap to add an event; tap a task or event to edit or delete it.
+- Tap a gap to add an event; tap a task or event to edit it, delete it or move it to another day, before or after planning.
+- Tap **Today** to plan another day. Tasks left over from past days move to today.
 
 Everything you enter stays in your browser's storage.
 

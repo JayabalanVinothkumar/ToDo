@@ -10,40 +10,63 @@ const uid = () => Math.random().toString(36).slice(2, 9);
 const buzz = n => { try { navigator.vibrate && navigator.vibrate(n); } catch {} };
 
 /* ---------- time ---------- */
-const today = () => { const d = new Date(); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; };
+const keyOf = d => `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+const today = () => keyOf(new Date());
 const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
 const up5 = m => Math.ceil(m / 5) * 5;
 const clock = m => { m = ((Math.round(m) % 1440) + 1440) % 1440; return `${Math.floor(m / 60) % 12 || 12}:${String(m % 60).padStart(2, "0")}`; };
 const span = m => { const h = Math.floor(m / 60), r = m % 60; return [h && `${h} h`, (r || !h) && `${r} min`].filter(Boolean).join(" "); };
 
+/* ---------- days ---------- */
+const dateOf = k => { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d); };
+const plusDays = (k, n) => { const d = dateOf(k); d.setDate(d.getDate() + n); return keyOf(d); };
+const dayName = k => k === today() ? "Today" : k === plusDays(today(), 1) ? "Tomorrow" : dateOf(k).toLocaleDateString("en-GB", {weekday: "short", day: "numeric", month: "short"}).replace(",", "");
+
 /* ---------- state ---------- */
 const KEY = "fit-my-day";
-let S, cloud = null, seeded = false;
+let store, cur = today(), cloud = null, seeded = false;   // store = {seen, at, days: {date: {tasks, events, plan}}}
+const dayOf = k => store.days[k] || (store.days[k] = {tasks: [], events: [], plan: null});
+const S = {                                               // the day on screen
+  get tasks() { return dayOf(cur).tasks; }, set tasks(v) { dayOf(cur).tasks = v; },
+  get events() { return dayOf(cur).events; }, set events(v) { dayOf(cur).events = v; },
+  get plan() { return dayOf(cur).plan; }, set plan(v) { dayOf(cur).plan = v; }
+};
 function sample() {
   const n = nowMin(), s = Math.ceil((n + 10) / 60) * 60, e = (name, off, dur, shape) => ({id: uid(), name, start: s + off, dur, extra: 0, shape});
-  return {date: today(), at: 0, plan: null,
+  return {seen: today(), at: 0, days: {[today()]: {plan: null,
     tasks: [["Groceries", 30, "green", "teeth"], ["Call the bank", 20, "yellow", "trap"], ["Reply to Sam", 10, "blue", "round"], ["Laundry", 30, "purple", "vee"]]
       .map(([name, dur, color, shape]) => ({id: uid(), name, dur, color, shape, extra: 0})),
-    events: [e("Team sync", 0, 30, "round"), e("1:1 with Kai", 75, 30, "trap"), e("Design review", 135, 45, "teeth"), e("Client call", 210, 30, "vee")]};
+    events: [e("Team sync", 0, 30, "round"), e("1:1 with Kai", 75, 30, "trap"), e("Design review", 135, 45, "teeth"), e("Client call", 210, 30, "vee")]}}};
 }
+// The first version kept a single day; read it as that day.
+const upgrade = o => !o ? null : o.days ? o : Array.isArray(o.tasks) ? {seen: o.date, at: o.at || 0, days: {[o.date]: {tasks: o.tasks, events: o.events || [], plan: o.plan || null}}} : null;
+// On a new day, tasks from days gone by move to today.
 function rollover() {
-  if (S.date === today()) return false;
-  S.date = today(); S.events = []; S.plan = null; S.tasks.forEach(t => t.extra = 0);
+  const t = today(); if (store.seen === t) return false;
+  store.seen = t;
+  const carried = [];
+  for (const k of Object.keys(store.days).sort((a, b) => dateOf(a) - dateOf(b))) if (dateOf(k) < dateOf(t)) { carried.push(...store.days[k].tasks); delete store.days[k]; }
+  carried.forEach(k => { k.extra = 0; });
+  const d = dayOf(t); d.tasks.unshift(...carried);
+  if (d.plan) settle(d);
+  if (dateOf(cur) < dateOf(t)) cur = t;
   return true;
 }
 function save() {
-  S.at = Date.now();
-  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {}
-  if (cloud) { clearTimeout(save.t); save.t = setTimeout(() => cloud.set({json: JSON.stringify(S)}).catch(() => {}), 500); }
+  store.at = Date.now();
+  for (const k of Object.keys(store.days)) { const d = store.days[k]; if (k !== cur && !d.tasks.length && !d.events.length) delete store.days[k]; }
+  const json = JSON.stringify(store);
+  try { localStorage.setItem(KEY, json); } catch {}
+  if (cloud) { clearTimeout(save.t); save.t = setTimeout(() => cloud.set({json}).catch(() => {}), 500); }
 }
 function load() {
-  try { S = JSON.parse(localStorage.getItem(KEY)); } catch {}
-  if (!S || !Array.isArray(S.tasks)) { S = sample(); seeded = true; }
+  try { store = upgrade(JSON.parse(localStorage.getItem(KEY))); } catch {}
+  if (!store) { store = sample(); seeded = true; }
   rollover();
 }
 
 /* ---------- planning ---------- */
-const evs = () => S.events.slice().sort((a, b) => a.start - b.start);
+const evs = (d = S) => d.events.slice().sort((a, b) => a.start - b.start);
 // Fill each gap, in order, with the tasks that use the most of it; ties go to more tasks, then to the oldest ones.
 function fit(tasks, from) {
   const out = {}, left = tasks.slice(), events = evs().filter(e => e.start + e.dur + e.extra > from);
@@ -72,6 +95,19 @@ function fit(tasks, from) {
   }
   left.forEach(k => { out[k.id] = t; t += k.dur; });
   return out;
+}
+// After an edit: everything keeps its place unless it now collides, then it takes the next gap that holds it.
+function settle(d, first) {
+  const p = d.plan, at = {}, fixed = evs(d).map(e => [e.start, e.start + e.dur + e.extra]), busy = fixed.slice();
+  const pos = t => t.id === first && t.id in p.at ? -1 : p.at[t.id] ?? Infinity;
+  for (const t of d.tasks.slice().sort((a, b) => pos(a) - pos(b))) {
+    const len = t.dur + t.extra; let s = p.at[t.id] ?? p.from;
+    if (busy.some(([a, b]) => s < b && s + len > a)) for (const [a, b] of busy.sort((x, y) => x[0] - y[0])) { if (b <= s) continue; if (a - s >= len) break; s = Math.max(s, b); }
+    at[t.id] = s; busy.push([s, s + len]);
+  }
+  let end = Math.max(p.from, ...fixed.map(f => f[1]));
+  for (const t of d.tasks.filter(t => at[t.id] >= end).sort((a, b) => at[a.id] - at[b.id])) { at[t.id] = end; end += t.dur + t.extra; }
+  p.at = at;
 }
 // The day as a list of rows: events, placed tasks, overruns and the free gaps between them.
 function rows(from, placed, withTail) {
@@ -243,7 +279,7 @@ function measure() {
   $("fade").style.height = T + 26 + "px";
   if (mode === "todo") kickDay.y = kickDay.to = ropeY + 97; else kickDay.y = kickDay.to = T + 86;
 }
-const viewFrom = () => up5(nowMin());
+const viewFrom = () => cur === today() ? up5(nowMin()) : Math.min(540, ...S.events.map(e => e.start));
 function curRows() {
   if (mode === "todo") return rows(from, null, true);
   return rows(S.plan ? S.plan.from : from, landed, false);
@@ -433,10 +469,10 @@ function render() {
     $("freeText").style.transform = `translateY(${f1(air + tall / 2 - .62 * rem)}px)`;
     $("sun").style.transform = `translateY(${f1(air + 377 + tall - .36 * rem)}px)`;
     $("ground").style.transform = `translateY(${f1(air + ph - 84 - .72 * rem)}px)`;
-    $("up").classList.toggle("on", rem < 60 && !loop);
+    $("up").classList.toggle("on", rem < 60 && !loop && !composing);
   } else $("up").classList.remove("on");
   if (mode === "todo") { const o = clamp(1 - st / 60, 0, 1); $("add").style.opacity = composing ? 1 : o; $("add").style.pointerEvents = o > .3 ? "" : "none"; $("fade").style.opacity = clamp(st / 40, 0, 1); }
-  else { $("add").style.opacity = mode === "flying" ? clamp(1 + pileY / 90, 0, 1) : 0; $("add").style.pointerEvents = "none"; $("fade").style.opacity = 0; }
+  else { $("add").style.opacity = mode === "flying" ? clamp(1 + pileY / 90, 0, 1) : 0; $("add").style.pointerEvents = "none"; if (composing) { $("add").style.opacity = 1; $("add").style.pointerEvents = ""; } $("fade").style.opacity = 0; }
   if (framed) {
     let c = "#f2e6d5", foot = false;
     if (mode === "plan") { const y = st + 29; for (const b of blocks.values()) if (b.row && b.sealed && b.y <= y && b.y + b.h > y) c = b.bg; foot = !!ph && page.offsetHeight - 90 < st + H; }
@@ -631,7 +667,7 @@ function rehome(k, edge) {
 }
 function endDrag(e) {
   const d = drag; if (!d || e.pointerId !== d.id) return;
-  d.done = true;
+  d.done = true; endDrag.at = Date.now();
   if (d.next) overrun(true);
   for (const b of blocks.values()) b.grip.classList.remove("on");
   drag = null; save(); layout(); setFree(true);
@@ -682,13 +718,13 @@ const parse = (buf = composing.buf) => {
   return {name: (m ? m[1] : buf).trim(), typed, field: m && m[2] ? "dur" : "name", dur: n >= 5 ? Math.min(n, composing.kind === "event" ? 600 : 240) : composing.base, raw: buf};
 };
 function openComposer(kind, item, start) {
-  if (composing || mode !== "todo") return;
-  scroll.scrollTo({top: 0, behavior: calm.matches ? "auto" : "smooth"});
+  if (composing || loop || mode === "flying") return;
+  if (mode === "todo") scroll.scrollTo({top: 0, behavior: calm.matches ? "auto" : "smooth"}); else $("dim").classList.add("on");
   const used = c => S.tasks.filter(t => t.color === c).length, order = ["red", "green", "yellow", "blue", "purple"];
   const color = item?.color || order.slice().sort((a, b) => used(a) - used(b))[0];
   const shape = item?.shape || (color === "red" ? "round" : SHAPES[(kind === "task" ? S.tasks : S.events).length % 4]);
   composing = {kind, item: item || null, id: item?.id || "new", buf: item ? item.name : "", base: item ? item.dur : 30, color, shape, start: item ? item.start : start, fresh: !item, strip: null, touched: false};
-  if (item && kind === "task") { const b = blocks.get(item.id); if (b) { removeBody(b); b.el.style.display = "none"; } }
+  if (item && kind === "task" && mode === "todo") { const b = blocks.get(item.id); if (b) { removeBody(b); b.el.style.display = "none"; } }
   const b = composing.b = new Block("composer", "task"); $("composer").append(b.el); b.el.classList.add("tile", "fly"); b.nm._own = b.mn._own = true;
   b.s = .9; b.dur = composing.base; b.h = tileH(b.dur);
   b.hit.addEventListener("click", e => {
@@ -722,12 +758,13 @@ function poseComposer() {
   b.text = () => {
     const pos = (el, X, Y, F) => { if (el === b.nm) { const over = textWidth(b.name) * F > TILE - 24; el.classList.toggle("wrap", over); el.style.width = over ? TILE - 26 + "px" : ""; el.style.webkitLineClamp = over ? Math.max(2, Math.floor((b.h - 28) / F)) : ""; } el.style.display = ""; el.style.opacity = 1; el.style.fontSize = f1(F) + "px"; el.style.transform = `translate(${X}px,${f1(Y)}px) translateY(-50%)`; };
     pos(b.nm, 13, (b.h - 20) / 2, fs); pos(b.mn, 13, b.h - 16, 16.5);
-    if (composing?.kind === "event") pos(b.tm, TILE - 13 - textWidth(clock(composing.start), 600) * 14, 13, 14); else b.tm.style.display = "none";
+    if (composing?.kind === "event") pos(b.tm, TILE - 13 - textWidth(clock(composing.start), 600) * 14, 25, 14); else b.tm.style.display = "none";
   };
   b.s = s; b.x = x - TILE / 2; b.y = y + h * s / 2 - h / 2; b.paint();
   if (!b.shown) { b.shown = true; if (!calm.matches) b.el.animate([{opacity: 0, scale: ".86"}, {opacity: 1, scale: "1"}], {duration: 220, easing: "cubic-bezier(.3,1.4,.5,1)"}); }
 }
 function closeComposer() {
+  $("dim").classList.remove("on"); $("add").blur();
   const c = composing; composing = null; c.b.el.remove(); $("kb").classList.remove("on", "lift"); $("kb").style.bottom = ""; $("add").classList.remove("x"); $("add").setAttribute("aria-label", "Add a task");
   $("native").blur(); native.on = false; count(); wake();
 }
@@ -735,13 +772,25 @@ function confirmComposer() {
   const c = composing; if (!c) return; const p = parse();
   if (!p.name) return cancelComposer();
   if (c.kind === "event") {
+    c.start = Math.min(c.start, 1435);
     if (c.item) Object.assign(c.item, {name: p.name, dur: p.dur, start: c.start});
     else S.events.push({id: uid(), name: p.name, start: c.start, dur: p.dur, extra: 0, shape: c.shape});
-    closeComposer(); save(); layout(); return;
+    closeComposer(); changed(); return;
   }
   let t = c.item; if (t) Object.assign(t, {name: p.name, dur: p.dur});
   else { t = {id: uid(), name: p.name, dur: p.dur, color: c.color, shape: c.shape, extra: 0}; S.tasks.push(t); }
-  const src = {y: c.b.y + c.b.h / 2}; closeComposer(); save(); dropIn(t, W / 2 - 20, src.y); buzz(8);
+  const src = {y: c.b.y + c.b.h / 2}; closeComposer();
+  if (mode === "plan") { changed(t.id); return; }
+  save(); dropIn(t, W / 2 - 20, src.y); buzz(8);
+}
+// Show an edit, keeping the plan in step when the day is already planned.
+function changed(id) {
+  if (mode === "plan") {
+    if (!S.tasks.length) { S.plan = null; save(); toTodo(true); return; }
+    settle(S, id); landed = S.plan.at; for (const b of blocks.values()) b.vy = 0;
+    save(); layout(); setFree(true);
+  } else { from = viewFrom(); save(); layout(); }
+  count(); wake();
 }
 function dropIn(t, x, y) {
   const old = tileScale; tileScale = crowd();
@@ -751,13 +800,21 @@ function dropIn(t, x, y) {
 }
 function cancelComposer() {
   const c = composing; if (!c) return; closeComposer();
-  if (c.item && c.kind === "task") dropIn(c.item, W / 2, T + 170);
+  if (c.item && c.kind === "task" && mode === "todo") dropIn(c.item, W / 2, T + 170);
 }
-function removeItem() {
-  const c = composing; closeComposer();
+function takeOut(c) {
   if (c.kind === "event") S.events = S.events.filter(e => e !== c.item); else { S.tasks = S.tasks.filter(t => t !== c.item); drop(c.item.id); }
-  save(); layout(); count();
 }
+function removeItem() { const c = composing; closeComposer(); takeOut(c); changed(); }
+function moveItem(key) {
+  const c = composing; if (!c || key === cur) return;
+  const p = parse(); closeComposer(); takeOut(c);
+  Object.assign(c.item, {name: p.name || c.item.name, dur: p.dur, extra: 0}); if (c.kind === "event") c.item.start = c.start;
+  const d = dayOf(key); (c.kind === "event" ? d.events : d.tasks).push(c.item);
+  if (d.plan) settle(d);
+  changed(); toast(`${c.item.name} moved to ${dayName(key)}`);
+}
+function toast(text) { const t = $("toast"); t.textContent = text; t.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("on"), 2200); }
 $("add").addEventListener("click", () => composing ? cancelComposer() : openComposer("task"));
 
 /* ---------- keyboard ---------- */
@@ -799,9 +856,10 @@ function drawSuggest() {
   const sg = $("kb").querySelector(".sg"), c = composing; if (!sg || !c) return;
   const p = parse(), put = (label, fn, cls) => ({label, fn, cls}), minutes = m => put(m + " min", () => { c.buf = p.name + " " + m; c.touched = true; edit(); });
   let l;
-  const shift = d => put(`${d > 0 ? "+" : "\u2212"}${Math.abs(d)} min`, () => { c.start = clamp(c.start + d, 0, 1435); c.touched = true; edit(); });
-  if (c.strip === "time") l = [shift(-15), shift(15), shift(60)];
-  else if (c.item && !c.touched) l = [put("Delete", removeItem, "del"), ...(c.kind === "event" ? [put("Move", () => { c.strip = "time"; drawSuggest(); }), minutes(c.base === 45 ? 30 : 45)] : [30, 45].map(minutes))];
+  const timeChip = put(clock(c.start || 0) + " \u2022 Time", () => { c.strip = "time"; drawSuggest(); }), other = put("Other day", () => openCal("Move to", moveItem));
+  const shift = d => put(`${d > 0 ? "+" : "\u2212"}${Math.abs(d) === 60 ? "1 h" : Math.abs(d) + " min"}`, () => { c.start = clamp(c.start + d, 0, 1435); edit(); });
+  if (c.strip === "time") l = [shift(-60), shift(-15), shift(15), shift(60)];
+  else if (c.item && !c.touched) l = [put("Delete", removeItem, "del"), other, ...(c.kind === "event" ? [timeChip] : []), ...[15, 30, 45, 60].filter(m => m !== c.base).map(minutes)];
   else if (p.field === "dur") { const n = p.typed; l = n.length === 1 && n !== "0" ? [minutes(n + "0"), minutes(n + "5")] : [minutes(p.dur)]; }
   else if (p.name && / $/.test(c.buf)) l = [15, 30, 45].map(minutes);
   else if (!p.name) l = (c.kind === "event" ? ["Meeting", "Lunch", "Call"] : ["Call", "Email", "Buy"]).map(w => put(w, () => { c.buf = w + " "; edit(); }));
@@ -809,7 +867,8 @@ function drawSuggest() {
     const q = p.name.toLowerCase(), known = [...new Set([...S.tasks.map(t => t.name), ...WORDS])].filter(w => w.toLowerCase().startsWith(q) && w.toLowerCase() !== q).slice(0, 2);
     l = [put(`\u201c${p.name}\u201d`, () => { c.buf = p.name + " "; edit(); }), ...known.map(w => put(w, () => { c.buf = w + " "; edit(); }))];
   }
-  sg.textContent = "";
+  if (c.kind === "event" && c.strip !== "time" && !(c.item && !c.touched)) l.push(timeChip);
+  sg.textContent = ""; sg.classList.toggle("many", l.length > 3); sg.scrollLeft = 0;
   for (const s of l) { const b = document.createElement("button"); b.type = "button"; b.textContent = s.label; if (s.cls) b.className = s.cls; b.addEventListener("pointerdown", e => e.preventDefault()); b.addEventListener("click", s.fn); sg.append(b); }
   while (sg.children.length < 3) { const f = document.createElement("button"); f.type = "button"; f.disabled = true; f.style.visibility = "hidden"; sg.append(f); }
 }
@@ -836,6 +895,7 @@ function placeNative() {
 $("native").addEventListener("input", e => { if (composing) { composing.buf = e.target.value.replace(/^\s+/, "").replace(/ {2,}/g, " ").slice(0, 60); composing.touched = true; edit(); } });
 if (window.visualViewport) { visualViewport.addEventListener("resize", placeNative); visualViewport.addEventListener("scroll", placeNative); }
 addEventListener("keydown", e => {
+  if (calPick) { if (e.key === "Escape") closeCal(); return; }
   if (!composing) { if ((e.key === "n" || e.key === "+") && mode === "todo" && !e.metaKey && !e.ctrlKey) { e.preventDefault(); openComposer("task"); } return; }
   if (e.key === "Enter") { e.preventDefault(); confirmComposer(); }
   else if (e.key === "Escape") cancelComposer();
@@ -861,27 +921,64 @@ addEventListener("keydown", e => {
   const up = e => { if (!tap || e.pointerId !== tap.id) return; const t = tap; tap = null; grab = null; wake(); if (!t.moved && e.type === "pointerup") { const k = S.tasks.find(k => k.id === t.b.id); if (k) openComposer("task", k); } };
   addEventListener("pointerup", up); addEventListener("pointercancel", up);
   page.addEventListener("click", e => {
-    if (mode !== "todo" || composing || loop || e.target.closest("#tiles,#todo")) return;
+    if (mode === "flying" || composing || loop || e.target.closest("#tiles,#todo,#todayTitle,.grip,#free") || Date.now() - endDrag.at < 350) return;
     const p = pt(e), b = [...blocks.values()].find(b => b.row && !b.body && p.y >= b.y && p.y < b.y + b.h);
     if (b?.kind === "event") openComposer("event", b.row.o);
-    else if (b?.kind === "extra") openComposer("event", b.row.owner);
+    else if (b?.kind === "task") openComposer("task", b.row.o);
+    else if (b?.kind === "extra") openComposer(S.events.includes(b.row.owner) ? "event" : "task", b.row.owner);
     else if (b?.kind === "gap") openComposer("event", null, b.row.start);
-    else if (p.y > kickDay.y + endY) openComposer("event", null, dayEnd(list));
+    else if (mode === "todo" && p.y > kickDay.y + endY) openComposer("event", null, Math.max(dayEnd(list), from));
   });
 }
 
 /* ---------- start ---------- */
 scroll.addEventListener("scroll", () => { if (!raf) render(); }, {passive: true});
-function boot() {
-  measure(); from = viewFrom();
-  if (S.plan) { S.tasks.forEach(pileTile); enterPlan(false); count(); } else toTodo(true);
-  tick();
+function show() {
+  for (const id of [...blocks.keys()]) drop(id);
+  shown = ""; from = viewFrom(); nameDay();
+  if (S.plan) { toTodo(true); S.tasks.forEach(pileTile); removeAllBodies(); enterPlan(false); scroll.scrollTop = 0; count(); } else toTodo(true);
+}
+function boot() { measure(); show(); tick(); }
+function nameDay() { const n = dayName(cur), el = $("dayName"); el.textContent = n; el.style.fontSize = Math.min(51, 166 / textWidth(n)) + "px"; $("day").setAttribute("aria-label", n + ", choose another day"); }
+function goDay(key) {
+  if (key === cur || mode === "flying" || loop || composing || drag) return;
+  const ahead = dateOf(key) > dateOf(cur); cur = key; show();
+  if (!calm.matches) scroll.animate([{transform: `translateX(${ahead ? 70 : -70}px)`, opacity: 0}, {transform: "none", opacity: 1}], {duration: 260, easing: "cubic-bezier(.2,.8,.3,1)"});
 }
 function tick() {
   $("clock").textContent = clock(nowMin());
-  if (rollover()) { save(); if (!composing && mode !== "flying") toTodo(true); }
-  else if (mode === "todo" && !composing && !loop && viewFrom() !== from) { from = viewFrom(); layout(); }
+  if (mode === "flying" || composing || loop || drag) return;
+  if (rollover()) { save(); show(); }
+  else if (mode === "todo" && viewFrom() !== from) { from = viewFrom(); layout(); }
 }
+
+/* ---------- day picker ---------- */
+let calPick = null, calMonth = null;
+function openCal(title, pick) {
+  calPick = pick; const d = dateOf(cur); calMonth = new Date(d.getFullYear(), d.getMonth(), 1);
+  $("calTitle").textContent = title; drawCal(); $("cal").classList.add("on"); $("shade").classList.add("on"); $("cal").inert = false;
+}
+function closeCal() { calPick = null; $("cal").classList.remove("on"); $("shade").classList.remove("on"); $("cal").inert = true; }
+function drawCal() {
+  const t = today(), grid = $("calGrid"), y = calMonth.getFullYear(), m = calMonth.getMonth(), lead = (calMonth.getDay() + 6) % 7, n = new Date(y, m + 1, 0).getDate();
+  $("calMonth").textContent = calMonth.toLocaleDateString("en-GB", {month: "long", year: "numeric"});
+  $("calPrev").disabled = calMonth <= dateOf(t);
+  grid.textContent = "";
+  for (const w of ["M", "T", "W", "T", "F", "S", "S"]) { const e = document.createElement("span"); e.textContent = w; grid.append(e); }
+  for (let d = 1; d <= n; d++) {
+    const k = keyOf(new Date(y, m, d)), b = document.createElement("button"), has = store.days[k]; b.type = "button"; b.textContent = d;
+    if (d === 1) b.style.gridColumn = lead + 1;
+    b.disabled = dateOf(k) < dateOf(t); b.classList.toggle("now", k === t); b.classList.toggle("sel", k === cur); b.classList.toggle("has", !!has && has.tasks.length + has.events.length > 0);
+    b.setAttribute("aria-label", dateOf(k).toLocaleDateString("en-GB", {weekday: "long", day: "numeric", month: "long"}));
+    b.addEventListener("click", () => { const f = calPick; closeCal(); f(k); }); grid.append(b);
+  }
+}
+$("day").addEventListener("click", () => { if (mode !== "flying" && !composing && !loop) openCal("Plan another day", goDay); });
+$("shade").addEventListener("click", closeCal);
+$("calPrev").addEventListener("click", () => { calMonth.setMonth(calMonth.getMonth() - 1); drawCal(); });
+$("calNext").addEventListener("click", () => { calMonth.setMonth(calMonth.getMonth() + 1); drawCal(); });
+$("calToday").addEventListener("click", () => { const f = calPick; closeCal(); f(today()); });
+$("calTomorrow").addEventListener("click", () => { const f = calPick; closeCal(); f(plusDays(today(), 1)); });
 let sized = "";
 addEventListener("resize", () => {
   const k = innerWidth + "x" + innerHeight; if (k === sized || native.on || mode === "flying" || loop) return; sized = k;
@@ -899,10 +996,10 @@ async function sync() {
   try {
     const [db, user] = await Promise.all([claude.use("db"), claude.use("user")]); if (!db || !user) return;
     const ref = db.doc(`data/users/${await user.id()}/days/current`), snap = await ref.get();
-    const theirs = snap.exists ? JSON.parse(snap.data().json) : null;
+    const theirs = snap.exists ? upgrade(JSON.parse(snap.data().json)) : null;
     cloud = ref;
-    if (theirs && (seeded || theirs.at > (S.at || 0)) && !composing && mode !== "flying" && !loop) { for (const id of [...blocks.keys()]) drop(id); S = theirs; rollover(); shown = ""; boot(); }
-    else if (S.at) save();
+    if (theirs && (seeded || theirs.at > (store.at || 0)) && !composing && mode !== "flying" && !loop) { store = theirs; rollover(); boot(); }
+    else if (store.at) save();
   } catch {}
 }
 if ("serviceWorker" in navigator && window.top === window && !window.claude && (location.protocol === "https:" || location.hostname === "localhost")) navigator.serviceWorker.register("sw.js").catch(() => {});
